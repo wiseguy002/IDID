@@ -43,6 +43,7 @@ Older status notes, the 14 November audit details and the full gotchas list are 
 
 ## Next
 
+- Security follow-up designs approved 28 November, not built. The documents stay on the owner's Mac (local branch `claude/gracious-liskov-3eda77`) until the fixes ship.
 - Spanish review email: the Gmail draft "Would you review iDID's Spanish?" is gone (not sent; checked 28 November). Redraft it once Rob names the reviewer, then he attaches `docs/i18n-review-es.csv` (see `docs/I18N.md`).
 - Advisory group outreach (volunteer for now; `docs/ADVISORY_GROUP.md`).
 - On hold by the owner's choice: Spanish phase 2 (remaining screens and website), Supabase backups, lawyer review.
@@ -89,3 +90,4 @@ Plain language, recommendations rather than option lists, outcome first, then wh
 No dated decision lines were recorded in this file before 2026-11-17. Add new ones here, newest last, as `YYYY-MM-DD: decision`.
 2026-11-17: Require Cloudflare Access MFA on the PR preview sites (`*.idid-site.pages.dev`); public sites unchanged.
 2026-11-28: DNSSEC for idid.care confirmed live; no Cloudflare support contact needed.
+2026-11-28: Approved designs for the remaining security follow-ups; publish their details only together with the fixes.

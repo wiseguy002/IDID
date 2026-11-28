@@ -43,7 +43,7 @@ Older status notes, the 14 November audit details and the full gotchas list are 
 
 ## Next
 
-- Security follow-up designs approved 28 November, not built. The documents stay on the owner's Mac (local branch `claude/gracious-liskov-3eda77`) until the fixes ship.
+- Security follow-up designs approved 28 November, not built. The documents stay on the owner's Mac (local branch `claude/security-designs-local`) until the fixes ship.
 - Spanish review email: the Gmail draft "Would you review iDID's Spanish?" is gone (not sent; checked 28 November). Redraft it once Rob names the reviewer, then he attaches `docs/i18n-review-es.csv` (see `docs/I18N.md`).
 - Advisory group outreach (volunteer for now; `docs/ADVISORY_GROUP.md`).
 - On hold by the owner's choice: Spanish phase 2 (remaining screens and website), Supabase backups, lawyer review.

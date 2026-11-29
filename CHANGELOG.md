@@ -15,6 +15,7 @@ Write each entry for the people who use iDID, in plain language. Add new changes
 ## [Unreleased]
 
 ### Security
+- Your private records now have their own protected place in your circle, invite links stay with whoever made them (invites not yet used were canceled once, so send new ones), and there are now generous limits on how much one account can create. **Update iDID on every device** to get this protection.
 - Stronger protection for your private records: another person in your circle can no longer overwrite or delete them.
 - Signing out now stops notifications and clears unsent requests on that device.
 - Removing someone, or making them view only, now cancels unused invite links in the circle.

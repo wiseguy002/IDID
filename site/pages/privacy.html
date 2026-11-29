@@ -3,7 +3,7 @@
   <div class="wrap narrow">
     <p class="eyebrow" data-cms="top-paragraph1" data-cms-type="rich" data-cms-label="Top of page: paragraph 1 (Privacy)">Privacy</p>
     <h1 data-cms="top-title1" data-cms-type="text" data-cms-label="Top of page: title 1">Your story stays yours</h1>
-    <p class="lede muted">iDID was built so that the people who run it can't read your journal. Here's how, in plain language. <span class="small">Last updated 13 November 2026.</span></p>
+    <p class="lede muted">iDID was built so that the people who run it can't read your journal. Here's how, in plain language. <span class="small">Last updated 28 November 2026.</span></p>
   </div>
 </section>
 <!-- cms:area id="sections" label="Page sections" -->
@@ -39,7 +39,8 @@
         <li>Your email address, and which accounts share a circle.</li>
         <li>The size of each encrypted record and when it changed.</li>
         <li>The times of reminders you turn on, so we can send a notification. Notifications only ever say something general, like "You have an appointment in 1 hour".</li>
-        <li>Each person's access in a circle (owner, can view and add, or view only), and whether each invite has been used or has expired. Who an invite is for is kept encrypted in your journal.</li>
+        <li>Each person's access in a circle (owner, can view and add, or view only), and whether each invite has been used or has expired. We also see who made each invite and a one-way fingerprint of its link. Who an invite is for is encrypted before upload: your circle can see the name, but the link and any contact details stay with whoever made it.</li>
+        <li>Which encrypted records are private, and which account each one belongs to, but not what they are.</li>
         <li>For a view you share with your therapist or someone else: an encrypted copy we can't read, when it was last updated, how many times it has been opened and when, and when it ends, if you set an end date.</li>
       </ul>
 
@@ -117,7 +118,8 @@
       <h2 data-cms="the-honest-limits-heading" data-cms-type="text" data-cms-label="The honest limits: heading">The honest limits</h2>
       <ul data-cms="the-honest-limits-list1" data-cms-type="rich" data-cms-label="The honest limits: list 1 (If you forget your passphrase and lose your…)">
         <li>If you forget your passphrase <em>and</em> lose your recovery code, nobody can recover your journal, including us.</li>
-        <li>People in your circle can read what's shared with the circle. Use "Only me" for anything that must stay with you.</li>
+        <li>People in your circle can read what's shared with the circle. Use "Only me" for anything that must stay with you. People who can add to your circle can also change or delete what's shared.</li>
+        <li>The newest protections for "Only me" records and invites apply once a device is updated, so update iDID on every device. If someone else in your circle shared a version of something you make private, that version can stay visible to the circle, and iDID tells you.</li>
         <li>When you remove someone from your circle or remove a therapist's access, they stop receiving anything new straight away. When the circle's owner removes someone, iDID also changes the circle's encryption key, so their old copy of the key can't open anything written later. Anything they already saw, saved or printed stays with them.</li>
         <li>Anyone holding a shared-view link can open it, so send it privately.</li>
         <li>Anything shown on screen can be seen by someone looking at your device, or by malware on it.</li>

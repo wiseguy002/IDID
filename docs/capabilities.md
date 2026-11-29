@@ -1,6 +1,6 @@
 # iDID capabilities memory bank
 
-**As of v0.18.3, 2026-11-17.** (Unreleased changes on `main` since 0.18.3: email-link fix, offline page fix, stronger security headers, gentler wording, weDID family footer and crisis bar. No new features.)
+**As of v0.18.3, 2026-11-17.** (Unreleased changes on `main` since 0.18.3: email-link fix, offline page fix, stronger security headers, gentler wording, weDID family footer and crisis bar. No new features. Built on a branch, not released: private-record slots, invite links kept with their maker, count limits; needs migration `20261129000000` applied first.)
 Sources read: `CLAUDE.md`, `README.md`, `CHANGELOG.md`, `docs/` (SECURITY, COMPLIANCE, I18N, STRATEGY, SETUP, DEPLOY, features.json), the folder layout of `app/src`, `supabase/migrations` and `supabase/functions`, and the Settings screen. I did not read every screen's code, so anything marked *(unsure)* comes from notes only.
 
 **Use this file before suggesting ideas.** If it's listed here, it's already built. Keep it plain-English.
@@ -19,7 +19,8 @@ A private, end-to-end encrypted journal for dissociation, DID and trauma respons
 - ✅ Auto-lock (5 minutes by default, adjustable), Lock now, **Quick hide** (clears memory, shows an ordinary-looking screen).
 - ✅ Change passphrase or recovery code; **Delete all data** (type "delete").
 - ✅ End-to-end encrypted sync: the server stores only ciphertext. Record ids are keyed hashes, so the server can't tell entries from parts or appointments.
-- ✅ "Only me" records use a personal key other circle members can't read. Always-private kinds: inner board, body basics, medications, comfort kit, therapy prep, check-ins, Explore progress, who's-here log, voice notes, weekly reflections, care shares.
+- ✅ "Only me" records use a personal key other circle members can't read. Always-private kinds: inner board, body basics, medications, comfort kit, therapy prep, check-ins, Explore progress, who's-here log, voice notes, weekly reflections, care shares, invite links.
+- ⚙️ **Unreleased:** each account's synced private records sit in a place only it can write; a note shows if someone has a shared version of something kept private. Needs the database update, then every device updated.
 - ✅ Circle key change when the owner removes someone (all-or-nothing in one database step; finishes itself if interrupted).
 - ✅ Privacy policy + terms (age 13+, Washington/Nevada/Connecticut/California health-data wording), incident plan, security doc. Never say "HIPAA compliant".
 - ✅ Opt-in **anonymous counts** (off by default; weekly screen-open totals, no account, no identity).
@@ -53,7 +54,7 @@ A private, end-to-end encrypted journal for dissociation, DID and trauma respons
 - ✅ **Explore and badges** (gentle milestones, no streaks, no comparison, at most one weekly suggestion).
 
 ## Trust circle and sharing
-- ✅ **Online circle**: each person on their own phone, one-time invite links (key in the `#` part, never sent to servers), statuses Waiting/Joined/Expired with Remind, New link, Cancel (only the maker or owner).
+- ✅ **Online circle**: each person on their own phone, one-time invite links (key in the `#` part, never sent to servers), statuses Waiting/Joined/Expired with Remind, New link, Cancel (only the maker or owner). Unreleased: only the maker has the link; the owner sees every status; others see just who it's for.
 - ✅ **Roles** set by the owner: can view and add, view only (server-enforced), or only selected information. Remove people; **hand the circle over** to the person it's about.
 - ✅ **Therapist / care-team view**: read-only, end-to-end encrypted link, chosen categories and dates, explicit consent, last-viewed status, end date, remove access. No account needed to view.
 - ✅ **Clinician summary** (print/PDF), **CSV export** (formula-safe), full **backup and restore**.
@@ -78,6 +79,8 @@ A private, end-to-end encrypted journal for dissociation, DID and trauma respons
 
 ## Hard limits and known leftovers
 - Circle members can read anything shared with the circle; use "Only me". Removing someone can't take back what they already downloaded. A circle member could vandalize shared records (use view-only).
+- Unreleased limits: 10 circles created per account, 20 unused invites and 50,000 shared records per circle (plus 50,000 private records per account in each circle), 1,000 unsent reminders, 10 push devices and 25 shared views per account. Counts only; no storage quota.
+- Older app versions stay unprotected until updated: a private deletion made there can reappear, and an owner's switch to shared made there isn't applied on updated devices that hold the record private. A shared version stays visible when iDID can't tell it's yours.
 - Anyone holding a shared-view link can open it. Calendar and CSV exports leave the encryption.
 - A writing member could pre-create a notification tag to hide one alert (low risk, left as is).
 - Supabase advisor: 21 expected warnings, 0 errors.

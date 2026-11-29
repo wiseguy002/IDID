@@ -196,7 +196,8 @@ export function factsFor(memberId: string, extra: { online: boolean; notificatio
     contacts: store.all('contacts').filter((c) => c.memberId === memberId).length,
     appointments: store.all('appointments').filter((a) => !a.memberIds.length || a.memberIds.includes(memberId)).length,
     careShares: store.all('careShares').filter((c) => c.subjectId === memberId).length,
-    invitesSent: store.all('invitations').filter((i) => i.createdBy === memberId).length,
+    // Invite hints, plus any older app's records not yet converted.
+    invitesSent: [...store.all('inviteHints'), ...store.all('invitations')].filter((i) => i.createdBy === memberId).length,
     fronts: store.all('fronts').filter((x) => x.memberId === memberId).length,
     voiceNotes: store.all('voice').filter((x) => x.memberId === memberId).length,
     weeklyReflections: store.all('reflections').filter((x) => x.memberId === memberId && !!(x.helped || x.hard || x.hope)).length,

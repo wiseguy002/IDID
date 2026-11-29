@@ -43,7 +43,7 @@ Older status notes, the 14 November audit details and the full gotchas list are 
 
 ## Next
 
-- Security follow-up designs approved 28 November, not built. The documents stay on the owner's Mac (local branch `claude/security-designs-local`) until the fixes ship.
+- Security follow-up designs approved 28 November. The first (private slots, invite links, limits) is built (see below); the rest are not built and stay on the owner's Mac (local branch `claude/security-designs-local`) until the fixes ship.
 - Spanish review email: the Gmail draft "Would you review iDID's Spanish?" is gone (not sent; checked 28 November). Redraft it once Rob names the reviewer, then he attaches `docs/i18n-review-es.csv` (see `docs/I18N.md`).
 - Advisory group outreach (volunteer for now; `docs/ADVISORY_GROUP.md`).
 - On hold by the owner's choice: Spanish phase 2 (remaining screens and website), Supabase backups, lawyer review.
@@ -57,8 +57,12 @@ Older status notes, the 14 November audit details and the full gotchas list are 
 - Merged (#54) and verified live 28 November.
 - **Pending, Rob approved 28 November:** apply migration `20261128000000_audit_fixes.sql` (dashboard SQL editor, recipe below) and redeploy the `send-push` function. **Blocked:** Supabase sign-in stops at two-factor and Rob couldn't get in. Needs Rob back in (recovery code, authenticator app, or Supabase support).
 - Check first whether it's already done: the repo has Supabase's GitHub integration ("Supabase Preview" check, passed on `main` after the merges, still waiting on the #54 merge commit), which may deploy migrations and functions by itself. Not confirmed. In the SQL editor: `select tgname from pg_trigger where tgname in ('members_gone_cancel_invites','members_demoted_cancel_invites','records_number');` (3 rows = triggers applied); also check `supabase_migrations.schema_migrations` and the function's last deploy date.
-- Still open: private safety plans and entries can still be overwritten by a circle writer (needs a design that tells a real "share" from a forged one); invite links visible to view-only people (needs a product choice: make invitations private, which drops the "who is this invite for" hint); member public keys not verified; per-person quotas on server tables; draft branches deploy with the production Cloudflare token (needs a GitHub environment); unsent requests unencrypted until sent; app JavaScript is one 970 kB file; hidden website pages can still be linked from page text.
+- Still open: member public keys not verified; per-person storage (byte) quotas; draft branches deploy with the production Cloudflare token (needs a GitHub environment); unsent requests unencrypted until sent; app JavaScript is one 970 kB file; hidden website pages can still be linked from page text. (Private-record overwrite, invite-link visibility and count limits: fixed by the change below once released.)
 - security.txt expires 12 November 2027: renew by October 2027.
+
+## 28 November 2026: private slots, invite links, limits
+
+- In a pull request from branch `claude/private-slots-invites-limits`, **not merged**. Migration `20261129000000` is **unapplied**: apply it (after `20261128000000`) **before** merging, since merging releases the app; needs Rob's OK. It cancels unused invites once. Limits: `docs/SECURITY.md`.
 
 ## Known leftovers / not tested
 
@@ -90,4 +94,6 @@ Plain language, recommendations rather than option lists, outcome first, then wh
 No dated decision lines were recorded in this file before 2026-11-17. Add new ones here, newest last, as `YYYY-MM-DD: decision`.
 2026-11-17: Require Cloudflare Access MFA on the PR preview sites (`*.idid-site.pages.dev`); public sites unchanged.
 2026-11-28: DNSSEC for idid.care confirmed live; no Cloudflare support contact needed.
+2026-11-28: Approved the design for private record slots, hidden invite links (hint stays) and count-only limits (`docs/superpowers/specs/2026-11-28-private-rows-invites-limits-design.md`; plan in `docs/superpowers/plans/`).
 2026-11-28: Approved designs for the remaining security follow-ups; publish their details only together with the fixes.
+2026-11-28: Private records get their own allowance per account in each circle (50,000, apart from the circle's 50,000 shared), so filling a circle can't block anyone's private records (migration `20261129000000`, not applied).

@@ -1,18 +1,25 @@
 /** In-memory server with the same access rules as the real schema, for tests. */
+import { NOT_CANCELED } from './remote';
 import type { CareShareRow, InviteRow, MembershipRow, ProfileRow, PushSub, RecordRow, ReminderRow, Remote } from './remote';
 
 /** The keyring's record id (keys.ts KEYRING_RID). Like the database, only rotateCircleKey may write it. */
 const KEYRING = 'keyring-circle-v1';
+/** Which count a record belongs to: its account for a private slot ('p-<account id>-<40 hex>'), '' for shared. */
+const countSlot = (rid: string) => (rid.startsWith('p-') ? rid.slice(2, -41) : '');
 
 export class FakeServer {
   profiles = new Map<string, ProfileRow>();
   members: MembershipRow[] = [];
-  invites = new Map<string, { circle_id: string; wrapped_circle_key: string; used: boolean; used_by: string | null; role: 'member' | 'viewer'; created_by: string; created_at: string; expires_at: string }>();
+  invites = new Map<string, { circle_id: string; wrapped_circle_key: string; used: boolean; used_by: string | null; role: 'member' | 'viewer'; created_by: string; created_at: string; expires_at: string; hint_match: string | null }>();
   careShares = new Map<string, CareShareRow & { owner: string; ct: string }>();
   records = new Map<string, RecordRow & { circle_id: string }>();
   reminders: (ReminderRow & { created_by: string })[] = [];
   subs: (PushSub & { user_id: string })[] = [];
   seq = 0;
+  /** Shared records a circle may hold before new ones are skipped (lowered in tests). */
+  recordLimit = 50000;
+  /** Private records each account may hold in a circle, apart from the shared ones (lowered in tests). */
+  slotLimit = 50000;
   listeners = new Map<string, Set<() => void>>();
   as(userId: string): Remote { return new FakeRemote(this, userId); }
   openCareShare(id: string) { return new FakeRemote(this, '').openCareShare(id); }
@@ -35,21 +42,28 @@ class FakeRemote implements Remote {
     this.s.members.push({ circle_id: id, user_id: this.uid, role: 'owner', sealed_circle_key: sealed, created_at: new Date(Date.now() + this.s.members.length).toISOString() });
     return id;
   }
-  async createInvite(c: string, wrapped: string, role: 'member' | 'viewer' = 'member') {
+  async createInvite(c: string, wrapped: string, role: 'member' | 'viewer' = 'member', hintMatch?: string) {
     this.writer(c); if (role === 'viewer') this.owner(c);
+    if (hintMatch !== undefined && !/^[0-9a-f]{64}$/.test(hintMatch)) throw new Error('invalid hint_match');
+    // Like the unique index: a match is used once per circle (so nobody can copy another invite's).
+    if (hintMatch !== undefined && [...this.s.invites.values()].some((i) => i.circle_id === c && i.hint_match === hintMatch)) throw new Error('duplicate key value violates unique constraint "invites_circle_hint_match"');
+    // Every invite made here expires in the future, as the server requires.
+    if ([...this.s.invites.values()].filter((i) => i.circle_id === c && !i.used && Date.parse(i.expires_at) > Date.now()).length >= 20) throw new Error('limit reached');
     const id = crypto.randomUUID();
-    this.s.invites.set(id, { circle_id: c, wrapped_circle_key: wrapped, used: false, used_by: null, role, created_by: this.uid, created_at: new Date().toISOString(), expires_at: new Date(Date.now() + 7 * 86400000).toISOString() });
+    this.s.invites.set(id, { circle_id: c, wrapped_circle_key: wrapped, used: false, used_by: null, role, created_by: this.uid, created_at: new Date().toISOString(), expires_at: new Date(Date.now() + 7 * 86400000).toISOString(), hint_match: hintMatch ?? null });
     return id;
   }
   async listInvites(c: string): Promise<InviteRow[]> {
     this.member(c);
-    return [...this.s.invites.entries()].filter(([, i]) => i.circle_id === c).map(([id, i]) => ({ id, created_at: i.created_at, expires_at: i.expires_at, used_by: i.used_by, used_at: i.used ? new Date().toISOString() : null, role: i.role, created_by: i.created_by }));
+    const owner = this.s.members.some((m) => m.circle_id === c && m.user_id === this.uid && m.role === 'owner');
+    return [...this.s.invites.entries()].filter(([, i]) => i.circle_id === c && (owner || i.created_by === this.uid)).map(([id, i]) => ({ id, created_at: i.created_at, expires_at: i.expires_at, used_by: i.used_by, used_at: i.used ? new Date().toISOString() : null, role: i.role, created_by: i.created_by, hint_match: i.hint_match }));
   }
   /** Like the server: whoever made the invite, or the owner, can cancel it; anyone else's attempt does nothing. */
   async revokeInvite(id: string) {
     const i = this.s.invites.get(id);
     const owner = i && this.s.members.some((m) => m.circle_id === i.circle_id && m.user_id === this.uid && m.role === 'owner');
     if (i && (i.created_by === this.uid || owner)) this.s.invites.delete(id);
+    else throw new Error(NOT_CANCELED);
   }
   async transferOwnership(c: string, u: string) {
     this.owner(c);
@@ -86,7 +100,7 @@ class FakeRemote implements Remote {
   async getRecord(c: string, rid: string) {
     this.member(c);
     const r = this.s.records.get(`${c}:${rid}`);
-    return r ? { rid: r.rid, ct: r.ct, seq: r.seq } : null;
+    return r ? { rid: r.rid, ct: r.ct, seq: r.seq, updated_by: r.updated_by } : null;
   }
   async circlePublicKeys(c: string) {
     if (!this.s.members.some((m) => m.circle_id === c && m.user_id === this.uid)) return [];
@@ -111,11 +125,50 @@ class FakeRemote implements Remote {
     return { cancelled, seq };
   }
   async push(c: string, rows: { rid: string; ct: string }[]) {
-    if (!rows.length) return;
+    if (!rows.length) return [];
     this.writer(c);
     if (rows.some((r) => r.rid === KEYRING)) throw new Error('rls: only the owner can change the keyring');
-    for (const r of rows) this.s.records.set(`${c}:${r.rid}`, { circle_id: c, rid: r.rid, ct: r.ct, seq: ++this.s.seq, updated_by: this.uid });
-    for (const l of this.s.listeners.get(c) ?? []) l();
+    // An account's own slot ('p-<account id>-<40 hex>'). One refused row refuses the whole request.
+    for (const r of rows.filter((x) => x.rid.startsWith('p-'))) {
+      if (r.rid.slice(2, -41) !== this.uid) throw new Error('this private record belongs to another account');
+      if (!r.ct.startsWith(`p:${this.uid}:`)) throw new Error('this private record has the wrong label');
+    }
+    // Like the database: shared records count toward the circle's limit, and each account's private slots toward
+    // that account's own limit in the circle.
+    const have = new Map<string, number>();
+    for (const r of this.s.records.values()) if (r.circle_id === c) have.set(countSlot(r.rid), (have.get(countSlot(r.rid)) ?? 0) + 1);
+    const saved: string[] = [];
+    for (const r of rows) {
+      const key = `${c}:${r.rid}`;
+      if (!this.s.records.has(key)) {
+        const n = have.get(countSlot(r.rid)) ?? 0;
+        if (n >= (countSlot(r.rid) ? this.s.slotLimit : this.s.recordLimit)) continue; // skipped, not refused
+        have.set(countSlot(r.rid), n + 1);
+      }
+      this.s.records.set(key, { circle_id: c, rid: r.rid, ct: r.ct, seq: ++this.s.seq, updated_by: this.uid });
+      saved.push(r.rid);
+    }
+    if (saved.length) for (const l of this.s.listeners.get(c) ?? []) l();
+    return saved;
+  }
+  /** Like disown_records: the owner only (anyone else saves nothing), existing rows only, never a slot of someone else; who wrote it is cleared. */
+  async disown(c: string, rows: { rid: string; ct: string }[]) {
+    if (!rows.length) return [];
+    if (!this.s.members.some((m) => m.circle_id === c && m.user_id === this.uid && m.role === 'owner')) return [];
+    for (const r of rows) {
+      const cur = this.s.records.get(`${c}:${r.rid}`);
+      if (cur && r.rid.startsWith('p-') && r.rid.slice(2, -41) !== this.uid) throw new Error('this private record belongs to another account');
+      if (cur && r.rid.startsWith('p-') && !r.ct.startsWith(`p:${this.uid}:`)) throw new Error('this private record has the wrong label');
+    }
+    const saved: string[] = [];
+    for (const r of rows) {
+      const cur = this.s.records.get(`${c}:${r.rid}`);
+      if (!cur || r.rid === KEYRING) continue;
+      this.s.records.set(`${c}:${r.rid}`, { ...cur, ct: r.ct, seq: ++this.s.seq, updated_by: undefined });
+      saved.push(r.rid);
+    }
+    if (saved.length) for (const l of this.s.listeners.get(c) ?? []) l();
+    return saved;
   }
   subscribe(c: string, fn: () => void) {
     const set = this.s.listeners.get(c) ?? new Set();

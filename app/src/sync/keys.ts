@@ -81,11 +81,20 @@ export async function openCircle(remote: Remote, acct: AccountKeys, circleId?: s
   throw new Error("Couldn't open this circle's key.");
 }
 
-/** Returns the token to put after `#invite=` in the link. The secret never reaches the server. */
+/**
+ * SHA-256 (hex) of an invite link's secret. It matches an invite's shared name to the server's invite row, and
+ * lets the person joining find who it was for. The secret is 256 random bits, so this reveals nothing about it.
+ */
+export async function inviteMatch(secretB64: string): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', fromB64(secretB64)));
+  return [...d].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Returns the token to put after `#invite=` in the link. The secret never reaches the server (only its match). */
 export async function makeInvite(remote: Remote, s: CircleSession, role: 'member' | 'viewer' = 'member'): Promise<string> {
   const secret = randomBytes(32);
   const kek = await deriveKeyFromSecret(secret, 'idid-invite');
-  const id = await remote.createInvite(s.circleId, await wrapAesKey(s.circleKey, kek, 'invite'), role);
+  const id = await remote.createInvite(s.circleId, await wrapAesKey(s.circleKey, kek, 'invite'), role, await inviteMatch(toB64(secret)));
   return `${id}.${toB64(secret)}`;
 }
 
@@ -192,23 +201,28 @@ export async function reencryptCircle(remote: Remote, s: CircleSession) {
   for (let after = 0; ;) {
     const rows = await remote.pull(s.circleId, after, 200);
     const out: { rid: string; ct: string }[] = [];
+    /** Rows someone else wrote: saved again without this account's name on them. */
+    const theirs: { rid: string; ct: string }[] = [];
     let done = rows.length < 200;
     for (const r of rows) {
       if (r.seq >= stopAt) { done = true; break; }
       after = Math.max(after, r.seq);
-      if (!r.ct.startsWith('c:')) continue;
+      // Slot ids ('p-…') hold only their account's personal-key rows. A shared-key row at one (planted before the
+      // server guarded slots) is never read, and re-saving it would be refused and fail the whole batch every time.
+      if (!r.ct.startsWith('c:') || r.rid.startsWith('p-')) continue;
       const aad = `${s.circleId}:${r.rid}`;
       try { await decryptJson(s.circleKey, r.ct.slice(2), aad); continue; } catch { /* not on the new key yet */ }
       for (const k of oldKeys) {
         try {
           const env = await decryptJson<Envelope>(k, r.ct.slice(2), aad);
           // Never re-sign someone else's write to a private kind: it would then look like the owner's own.
-          if (!(ALWAYS_PRIVATE.includes(env.kind) && r.updated_by !== s.userId)) out.push({ rid: r.rid, ct: `c:${await encryptJson(s.circleKey, env, aad)}` });
+          if (!(ALWAYS_PRIVATE.includes(env.kind) && r.updated_by !== s.userId)) (r.updated_by === s.userId ? out : theirs).push({ rid: r.rid, ct: `c:${await encryptJson(s.circleKey, env, aad)}` });
           break;
         } catch { /* try an older key */ }
       }
     }
     if (out.length) await remote.push(s.circleId, out);
+    if (theirs.length) await remote.disown(s.circleId, theirs);
     if (done) break;
   }
 }

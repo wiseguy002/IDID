@@ -316,6 +316,8 @@ export interface SafetyPlan {
   /** Shared with the trust circle so they can help, or only me. */
   visibility: 'circle' | 'private';
   updatedAt: number;
+  /** The account that first saved this plan (set by the store; unset on plans made before accounts or signed out). */
+  createdBy?: string;
 }
 
 /** A note on a system's inner message board, between parts. */
@@ -411,7 +413,37 @@ export interface SessionPrep {
   createdAt: number;
 }
 
-/** An invitation to join the online circle. Kept in the circle; the id matches the server's invite. */
+/**
+ * The private half of an invite, kept only on its maker's devices: the link and the server's invite id, either
+ * of which is enough to join, and the contact used to fill in Remind.
+ */
+export interface InviteLink {
+  /** The server's invite id. */
+  id: ID;
+  hintId: ID;
+  link: string;
+  contact: string;
+}
+
+/** The shared half of an invite: who it's for, so the circle can see it, without the link or server id. */
+export interface InviteHint {
+  /** Random, unrelated to the server's invite id. */
+  id: ID;
+  name: string;
+  /** The person in the circle it's for, so they're linked automatically when they join. */
+  memberId: ID | null;
+  role: 'member' | 'viewer';
+  createdBy: ID | null;
+  createdAt: number;
+  cancelledAt: number | null;
+  /** SHA-256 of the link's secret (hex), matching the server's `hint_match`; null if the link isn't known. */
+  match: string | null;
+}
+
+/**
+ * An invitation as older versions of the app saved it: the whole link, shared with the circle. Only read now
+ * (each maker's updated device turns its own into an InviteHint and an InviteLink).
+ */
 export interface Invitation {
   id: ID;
   /** Who it's for, as the inviter wrote it. */

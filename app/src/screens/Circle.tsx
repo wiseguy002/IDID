@@ -6,7 +6,7 @@ import { partWords, roleLabel } from '../lib/util';
 import { ROLE_LABELS, type Member, type MemberRole, type Part } from '../types';
 import { PageHead, Sheet, Switch } from '../components/ui';
 import { Icon } from '../components/Icon';
-import { AccessPanel, InvitationsCard, InviteSheet, personStatus, useRoster } from '../components/Invites';
+import { AccessPanel, InvitationsCard, InviteSheet, personStatus, useInvites, useRoster } from '../components/Invites';
 
 function MemberForm({ m, onClose, roster }: { m: Member; onClose: () => void; roster: ReturnType<typeof useRoster> }) {
   const { members, toast } = useApp();
@@ -85,7 +85,7 @@ export default function Circle() {
   const [editP, setEditP] = useState<Part | null>(null);
   const [inviting, setInviting] = useState(false);
   const roster = useRoster();
-  const invites = useAll('invitations');
+  const invites = useInvites(roster);
   const shares = useAll('careShares');
   const w = partWords(settings.partWord);
   const tracked = members.filter((m) => m.tracked);

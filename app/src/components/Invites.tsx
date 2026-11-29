@@ -3,27 +3,31 @@
  * what each person can do. Invite links are sent from this device (share sheet, text, email), never
  * by our server: the key in the link must not pass through it.
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAll } from '../db';
 import { useApp } from '../state';
 import {
-  cancelInvitation, circleAccounts, currentUserId, inviteStatuses, invitePerson, refreshRole, removeAccount, renewInvitation, setAccess, statusOf, transferCircle, useAccount,
+  cancelInvitation, cancelInviteRow, circleAccounts, currentUserId, inviteStatuses, invitePerson, refreshRole, removeAccount, renewInvitation, setAccess, transferCircle, useAccount,
 } from '../sync/account';
+import { inviteItems, isOpen, type InviteItem } from '../sync/invites';
 import type { InviteRow, MembershipRow } from '../sync/remote';
-import type { Invitation, Member } from '../types';
+import type { Member } from '../types';
 import { relTime } from '../lib/util';
 import { Sheet } from './ui';
 import { Icon } from './Icon';
 
 const fmtDay = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 
-export function inviteMessage(inv: Invitation, expiresAt?: string) {
+/** What's needed to send an invite: only on the devices of whoever made it. */
+interface Sendable { name: string; link: string; contact: string }
+
+export function inviteMessage(inv: Pick<Sendable, 'name' | 'link'>, expiresAt?: string) {
   const until = expiresAt ? ` It works once and expires on ${fmtDay(Date.parse(expiresAt))}.` : ' It works once.';
   return `Hi${inv.name ? ` ${inv.name}` : ''}, here's your invite to my iDID circle. Open it to set up iDID and join me.${until}\n\n${inv.link}`;
 }
 
 /** Ways to send an invite from this device. */
-export function SendOptions({ inv, expiresAt }: { inv: Invitation; expiresAt?: string }) {
+export function SendOptions({ inv, expiresAt }: { inv: Sendable; expiresAt?: string }) {
   const { toast } = useApp();
   const msg = inviteMessage(inv, expiresAt);
   const email = inv.contact.includes('@') ? inv.contact.trim() : '';
@@ -38,11 +42,14 @@ export function SendOptions({ inv, expiresAt }: { inv: Invitation; expiresAt?: s
   );
 }
 
-/** Accounts and invite statuses for the connected circle, refreshed after each sync. */
+/**
+ * Accounts and invite statuses for the connected circle, refreshed after each sync. `rows` is null until the
+ * server's list has been read (the server lists only the invites this account made, or all of them for the owner).
+ */
 export function useRoster() {
   const a = useAccount();
   const [accounts, setAccounts] = useState<MembershipRow[]>([]);
-  const [rows, setRows] = useState<Map<string, InviteRow>>(new Map());
+  const [rows, setRows] = useState<Map<string, InviteRow> | null>(null);
   const refresh = useCallback(() => {
     if (a.phase !== 'connected') return;
     circleAccounts().then(setAccounts).catch(() => undefined);
@@ -53,34 +60,52 @@ export function useRoster() {
   return { connected: a.phase === 'connected', isOwner: a.role === 'owner', canInvite: a.role === 'owner' || a.role === 'member', accounts, rows, refresh };
 }
 
-/** One invitation with its status and what you can do about it. */
-function InviteRowView({ inv, row, onChange, onSend }: { inv: Invitation; row?: InviteRow; onChange: () => void; onSend: (i: Invitation, expiresAt?: string) => void }) {
+/** Every invite this account can see, newest first (see sync/invites.ts). */
+export function useInvites(roster: ReturnType<typeof useRoster>): InviteItem[] {
+  const hints = useAll('inviteHints'), links = useAll('inviteLinks'), old = useAll('invitations'), members = useAll('members');
+  return useMemo(() => inviteItems({ hints, links, old, members }, roster.rows, { me: currentUserId(), isOwner: roster.isOwner }), [hints, links, old, members, roster.rows, roster.isOwner]);
+}
+
+/** One invite with its status and what you can do about it. People who didn't make it (other than the owner) see only who it's for. */
+function InviteRowView({ item, isOwner, onChange, onSend }: { item: InviteItem; isOwner: boolean; onChange: () => void; onSend: (i: Sendable, expiresAt?: string) => void }) {
   const { toast } = useApp();
   const [busy, setBusy] = useState(false);
-  const st = statusOf(inv, row);
-  // A waiting invite can be canceled (or replaced) only by whoever made it, or by the circle's owner.
-  const role = useAccount().role;
-  const mayCancel = !row || row.created_by === currentUserId() || role === 'owner';
+  const st = item.status;
+  const name = item.name || 'Someone';
+  const viewOnly = item.role === 'viewer' && <span className="small muted"> · view only</span>;
+  if (!st) {
+    return (
+      <div className="invite-row">
+        <strong>Invite for {name}</strong>{viewOnly}<br />
+        <span className="small muted">Invited {relTime(item.createdAt)}</span>
+      </div>
+    );
+  }
+  // A waiting invite can be canceled only by whoever made it, or by the circle's owner. Sending it, or making a
+  // new link, needs the link itself, which only its maker's devices have.
+  const mayCancel = !!item.link || isOwner || (!!item.row && item.row.created_by === currentUserId());
+  const send = item.link?.link ? { name: item.name, link: item.link.link, contact: item.link.contact } : null;
   const act = async (fn: () => Promise<void>) => { setBusy(true); try { await fn(); } catch (e) { toast(e instanceof Error ? e.message : 'Something went wrong.'); } setBusy(false); onChange(); };
   return (
     <div className="invite-row" data-status={st}>
       <div className="row between" style={{ alignItems: 'flex-start' }}>
         <div>
-          <b>{inv.name || 'Someone'}</b>{inv.role === 'viewer' && <span className="small muted"> · view only</span>}<br />
+          <strong>{item.name || 'Name unknown'}</strong>{viewOnly}<br />
           <span className="small muted">
-            {st === 'joined' ? `Joined ${row?.used_at ? relTime(Date.parse(row.used_at)) : ''}`
-              : st === 'waiting' ? `Invited ${relTime(inv.createdAt)} · expires ${row ? fmtDay(Date.parse(row.expires_at)) : ''}`
-              : st === 'expired' ? `Invited ${relTime(inv.createdAt)} · the link has expired`
+            {st === 'joined' ? `Joined ${item.row?.used_at ? relTime(Date.parse(item.row.used_at)) : ''}`
+              : st === 'waiting' ? `Invited ${relTime(item.createdAt)}${item.row ? ` · expires ${fmtDay(Date.parse(item.row.expires_at))}` : ''}`
+              : st === 'expired' ? `Invited ${relTime(item.createdAt)} · the link has expired`
               : 'This link no longer works'}
           </span>
+          {!item.name && st === 'waiting' && <><br /><span className="tiny muted">Made on an older version of iDID, so who it’s for isn’t shown here.</span></>}
         </div>
         <span className={`tag status-${st}`}>{st === 'joined' ? '✓ Joined' : st === 'waiting' ? 'Waiting' : st === 'expired' ? 'Expired' : 'Canceled'}</span>
       </div>
-      {st !== 'joined' && (
+      {st !== 'joined' && (item.link || (st === 'waiting' && mayCancel)) && (
         <div className="row" style={{ marginTop: '.5rem', flexWrap: 'wrap' }}>
-          {st === 'waiting' && <button className="btn sm" disabled={busy} onClick={() => onSend(inv, row?.expires_at)}><Icon name="bell" size={15} /> Remind</button>}
-          {(st !== 'waiting' || mayCancel) && <button className="btn sm" disabled={busy} onClick={() => act(async () => { onSend(await renewInvitation(inv.id)); toast('New link ready. The old one no longer works.'); })}>New link</button>}
-          {st === 'waiting' && mayCancel && <button className="btn ghost sm" disabled={busy} onClick={() => act(async () => { await cancelInvitation(inv.id); toast('Invite canceled.'); })}>Cancel invite</button>}
+          {st === 'waiting' && send && <button className="btn sm" disabled={busy} onClick={() => onSend(send, item.row?.expires_at)}><Icon name="bell" size={15} /> Remind</button>}
+          {item.link && item.hint && <button className="btn sm" disabled={busy} onClick={() => act(async () => { const r = await renewInvitation(item.hint!.id); onSend({ name: r.hint.name, link: r.link.link, contact: r.link.contact }); toast('New link ready. The old one no longer works.'); })}>New link</button>}
+          {st === 'waiting' && mayCancel && <button className="btn ghost sm" disabled={busy} onClick={() => act(async () => { if (item.hint) await cancelInvitation(item.hint.id); else if (item.row) await cancelInviteRow(item.row.id); toast('Invite canceled.'); })}>Cancel invite</button>}
         </div>
       )}
     </div>
@@ -89,32 +114,34 @@ function InviteRowView({ inv, row, onChange, onSend }: { inv: Invitation; row?: 
 
 /** The "send it again" sheet, kept outside the rows so it stays open when a row moves (e.g. after New link). */
 function useSendSheet() {
-  const [sending, setSending] = useState<{ inv: Invitation; expiresAt?: string } | null>(null);
+  const [sending, setSending] = useState<{ inv: Sendable; expiresAt?: string } | null>(null);
   const sheet = sending && (
     <Sheet title={`Send to ${sending.inv.name || 'them'}`} onClose={() => setSending(null)}>
       <p className="small muted">Send it the way they're most likely to see it. If it went to spam, a text often works best. It's sent from your device, so the key in the link never passes through our server.</p>
       <SendOptions inv={sending.inv} expiresAt={sending.expiresAt} />
     </Sheet>
   );
-  return { onSend: (inv: Invitation, expiresAt?: string) => setSending({ inv, expiresAt }), sheet };
+  return { onSend: (inv: Sendable, expiresAt?: string) => setSending({ inv, expiresAt }), sheet };
 }
 
 /** All invitations for this circle, newest first. */
 export function InvitationsCard({ roster }: { roster: ReturnType<typeof useRoster> }) {
-  const invites = useAll('invitations');
+  const items = useInvites(roster);
   const [showOld, setShowOld] = useState(false);
   const send = useSendSheet();
-  if (!roster.connected || !invites.length) return null;
-  const sorted = [...invites].sort((a, b) => b.createdAt - a.createdAt);
-  const live = sorted.filter((i) => ['waiting', 'expired'].includes(statusOf(i, roster.rows.get(i.id))));
-  const done = sorted.filter((i) => !live.includes(i));
+  if (!roster.connected || !items.length) return null;
+  const live = items.filter((i) => isOpen(i));
+  // Finished ones are listed only for people who can see their status.
+  const done = items.filter((i) => !isOpen(i) && i.status);
+  if (!live.length && !done.length) return null;
+  const row = (i: InviteItem) => <InviteRowView key={i.key} item={i} isOwner={roster.isOwner} onChange={roster.refresh} onSend={send.onSend} />;
   return (
     <div className="card">
       <h2 style={{ marginTop: 0 }}>Invitations</h2>
       {!live.length && <p className="small muted">No invitations waiting.</p>}
-      {live.map((i) => <InviteRowView key={i.id} inv={i} row={roster.rows.get(i.id)} onChange={roster.refresh} onSend={send.onSend} />)}
+      {live.map(row)}
       {done.length > 0 && <button className="btn ghost sm" onClick={() => setShowOld(!showOld)}>{showOld ? 'Hide' : 'Show'} joined and canceled ({done.length})</button>}
-      {showOld && done.map((i) => <InviteRowView key={i.id} inv={i} row={roster.rows.get(i.id)} onChange={roster.refresh} onSend={send.onSend} />)}
+      {showOld && done.map(row)}
       {send.sheet}
     </div>
   );
@@ -134,7 +161,7 @@ export function AccessChoice({ value, onChange, isOwner }: { value: Access; onCh
         const locked = o.value === 'viewer' && !isOwner;
         return (
           <button key={o.value} type="button" role="radio" aria-checked={value === o.value} className={`access-opt${value === o.value ? ' on' : ''}`} disabled={locked} onClick={() => onChange(o.value)}>
-            <b>{o.label}</b><span className="small muted">{locked ? 'Only the circle’s owner can give view-only access.' : o.hint}</span>
+            <strong>{o.label}</strong><span className="small muted">{locked ? 'Only the circle’s owner can give view-only access.' : o.hint}</span>
           </button>
         );
       })}
@@ -149,12 +176,12 @@ export function InviteSheet({ member, onClose }: { member?: Member | null; onClo
   const [name, setName] = useState(member?.name ?? '');
   const [access, setAccessChoice] = useState<Access>('member');
   const [contact, setContact] = useState('');
-  const [made, setMade] = useState<Invitation | null>(null);
+  const [made, setMade] = useState<Sendable | null>(null);
   const [busy, setBusy] = useState(false);
   if (!roster.connected) {
     return (
       <Sheet title="Invite someone" onClose={onClose}>
-        <p>To invite people on their own devices, connect your circle online first. It takes a minute: sign in with your email and choose <b>Create our circle</b>.</p>
+        <p>To invite people on their own devices, connect your circle online first. It takes a minute: sign in with your email and choose <strong>Create our circle</strong>.</p>
         <button className="btn primary" onClick={() => { onClose(); go({ name: 'account' }); }}>Connect online</button>
       </Sheet>
     );
@@ -162,7 +189,7 @@ export function InviteSheet({ member, onClose }: { member?: Member | null; onClo
   const make = async () => {
     if (access === 'selected') { onClose(); go({ name: 'careteam', memberId: member?.id, newName: name.trim() }); return; }
     setBusy(true);
-    try { setMade(await invitePerson({ name: name.trim(), memberId: member?.id ?? null, role: access, contact: contact.trim() })); roster.refresh(); }
+    try { const r = await invitePerson({ name: name.trim(), memberId: member?.id ?? null, role: access, contact: contact.trim() }); setMade({ name: r.hint.name, link: r.link.link, contact: r.link.contact }); roster.refresh(); }
     catch (e) { toast(e instanceof Error ? e.message : 'Could not make an invite.'); }
     setBusy(false);
   };
@@ -180,7 +207,7 @@ export function InviteSheet({ member, onClose }: { member?: Member | null; onClo
         </div>
       ) : (
         <div className="stack">
-          <p className="small">Send this to {made.name || 'them'} privately. You'll see <b>Joined</b> on your Circle page once they're in, and you can remind them or make a new link any time.</p>
+          <p className="small">Send this to {made.name || 'them'} privately. You'll see <strong>Joined</strong> on your Circle page once they're in, and you can remind them or make a new link any time.</p>
           <SendOptions inv={made} />
           <button className="btn ghost" onClick={onClose}>Done</button>
         </div>
@@ -192,7 +219,7 @@ export function InviteSheet({ member, onClose }: { member?: Member | null; onClo
 /** Access controls for one person, shown in their profile. */
 export function AccessPanel({ member, roster }: { member: Member; roster: ReturnType<typeof useRoster> }) {
   const { go, toast } = useApp();
-  const invites = useAll('invitations');
+  const invites = useInvites(roster);
   const shares = useAll('careShares');
   const [inviting, setInviting] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -200,7 +227,8 @@ export function AccessPanel({ member, roster }: { member: Member; roster: Return
   const [handing, setHanding] = useState(false);
   const [sure, setSure] = useState(false);
   const account = member.userId ? roster.accounts.find((x) => x.user_id === member.userId) : undefined;
-  const pending = invites.filter((i) => i.memberId === member.id && statusOf(i, roster.rows.get(i.id)) === 'waiting').sort((a, b) => b.createdAt - a.createdAt)[0];
+  // The newest invite for them still waiting (or, for people who can't see its status, still within its 7 days).
+  const pending = invites.find((i) => i.memberId === member.id && (i.status === 'waiting' || (!i.status && isOpen(i))));
   const share = shares.find((s) => s.memberId === member.id);
   const isMe = member.userId && member.userId === currentUserId();
   const act = async <T,>(fn: () => Promise<T>, done: string | ((r: T) => string)) => { setBusy(true); try { const r = await fn(); toast(typeof done === 'string' ? done : done(r)); } catch (e) { toast(e instanceof Error ? e.message : 'Something went wrong.'); } setBusy(false); roster.refresh(); };
@@ -212,7 +240,7 @@ export function AccessPanel({ member, roster }: { member: Member; roster: Return
       {isMe ? <p className="small muted" style={{ margin: 0 }}>This is you{account ? ` (${account.role === 'owner' ? 'circle owner' : account.role === 'viewer' ? 'view only' : 'can view and add'})` : ''}.</p>
         : account ? (
           <>
-            <p className="small" style={{ margin: 0 }}>{member.name} uses iDID: <b>{account.role === 'owner' ? 'circle owner' : account.role === 'viewer' ? 'view only' : 'can view and add'}</b>.</p>
+            <p className="small" style={{ margin: 0 }}>{member.name} uses iDID: <strong>{account.role === 'owner' ? 'circle owner' : account.role === 'viewer' ? 'view only' : 'can view and add'}</strong>.</p>
             {roster.isOwner && account.role !== 'owner' && (
               <>
                 <AccessChoice value={account.role === 'viewer' ? 'viewer' : 'member'} isOwner onChange={(v) => {
@@ -225,10 +253,10 @@ export function AccessPanel({ member, roster }: { member: Member; roster: Return
             )}
           </>
         ) : share ? (
-          <div className="row between"><span className="small">{member.name} sees <b>selected information</b>{share.publishedAt ? '' : ' (not sent yet)'}.</span>
+          <div className="row between"><span className="small">{member.name} sees <strong>selected information</strong>{share.publishedAt ? '' : ' (not sent yet)'}.</span>
             <button className="btn sm" onClick={() => go({ name: 'careteam' })}>Manage</button></div>
         ) : pending ? (
-          <InviteRowView inv={pending} row={roster.rows.get(pending.id)} onChange={roster.refresh} onSend={send.onSend} />
+          <InviteRowView item={pending} isOwner={roster.isOwner} onChange={roster.refresh} onSend={send.onSend} />
         ) : (
           <>
             <p className="small muted" style={{ margin: 0 }}>{member.name} doesn't use iDID yet{member.userId ? ' in this circle' : ''}.</p>
@@ -260,14 +288,18 @@ export function AccessPanel({ member, roster }: { member: Member; roster: Return
   );
 }
 
-/** A short status for a person in the People list. */
-export function personStatus(m: Member, roster: ReturnType<typeof useRoster>, invites: Invitation[], shares: { memberId: string | null }[]): string {
+/** A short status for a person in the People list. `invites` from useInvites (newest first). */
+export function personStatus(m: Member, roster: ReturnType<typeof useRoster>, invites: InviteItem[], shares: { memberId: string | null }[]): string {
   if (!roster.connected) return '';
   const acc = m.userId ? roster.accounts.find((x) => x.user_id === m.userId) : undefined;
   if (acc) return acc.role === 'owner' ? 'owner' : acc.role === 'viewer' ? 'view only' : 'uses iDID';
   if (shares.some((s) => s.memberId === m.id)) return 'sees selected info';
-  const inv = invites.filter((i) => i.memberId === m.id).sort((a, b) => b.createdAt - a.createdAt)[0];
-  if (inv) { const st = statusOf(inv, roster.rows.get(inv.id)); if (st === 'waiting') return 'invited · waiting'; if (st === 'expired') return 'invite expired'; }
+  const inv = invites.find((i) => i.memberId === m.id);
+  if (inv) {
+    if (inv.status === 'waiting') return 'invited · waiting';
+    if (inv.status === 'expired') return 'invite expired';
+    if (!inv.status && isOpen(inv)) return 'invited';
+  }
   return '';
 }
 

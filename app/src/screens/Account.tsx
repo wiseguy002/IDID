@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { store, updateDevice } from '../db';
 import { useApp } from '../state';
-import { circleAccounts, currentUserId, join, sendCode, signOut, startCircle, syncNow, unlockKeys, useAccount, verifyCode } from '../sync/account';
+import { circleAccounts, currentUserId, join, LIMIT_MESSAGE, sendCode, signOut, startCircle, syncNow, unlockKeys, useAccount, verifyCode } from '../sync/account';
 import { enablePush, pushAvailable } from '../sync/push';
 import { relTime, roleLabel } from '../lib/util';
 import { PageHead, Sheet } from '../components/ui';
@@ -90,7 +90,8 @@ export default function Account() {
     setBusy(true); setErr('');
     try { await fn(); } catch (e) {
       const m = e instanceof Error ? e.message : '';
-      setErr(/fetch|network|load failed/i.test(m) ? "Couldn't reach the server. Check your connection and try again." : m || 'Something went wrong. Please try again.');
+      if (m.startsWith(LIMIT_MESSAGE)) toast(m);
+      else setErr(/fetch|network|load failed/i.test(m) ? "Couldn't reach the server. Check your connection and try again." : m || 'Something went wrong. Please try again.');
     }
     setBusy(false);
   };
@@ -184,6 +185,8 @@ export default function Account() {
             </div>
             <p className="small muted">Signed in as {a.email}. Changes sync automatically and are end-to-end encrypted.</p>
             {a.error && <p className="small" style={{ color: 'var(--warm-text)' }}>{a.error}</p>}
+            {a.heldBack > 0 && <p className="small" role="status" style={{ color: 'var(--warm-text)' }}>Some changes are saved on this device but haven’t been backed up to your circle.</p>}
+            {a.sharedElsewhere && <p className="small" role="status">Someone in your circle has a shared version of something you keep private. Yours stays private.</p>}
             <div className="row">
               <button className="btn sm" onClick={() => syncNow()}>Sync now</button>
               {pushAvailable() && <button className="btn sm" onClick={() => run(async () => { if (Notification.permission !== 'granted' && (await Notification.requestPermission()) !== 'granted') throw new Error('Notifications are blocked in this browser.'); toast((await enablePush()) ? 'Notifications on for this device.' : "Couldn't turn on notifications."); })}><Icon name="bell" size={16} /> Notify this device</button>}

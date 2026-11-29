@@ -14,9 +14,10 @@ import { nudgeTimesBetween } from '../lib/nudges';
 import { nudgesFor } from '../lib/useReminders';
 import { SyncEngine, type SyncState } from './engine';
 import { restoreJournal } from './restore';
-import { createAccount, createCircle, rewrapAccount, joinWithInvite, makeInvite, openAccount, openCircle, reencryptCircle, restoreSession, rotateCircleKey, serialiseSession, type CircleSession, type MaybeCircle } from './keys';
-import type { CircleRole, InviteRow, Remote, ReminderRow } from './remote';
-import type { CareShare, Invitation } from '../types';
+import { createAccount, createCircle, rewrapAccount, joinWithInvite, openAccount, openCircle, reencryptCircle, restoreSession, rotateCircleKey, serialiseSession, type CircleSession, type MaybeCircle } from './keys';
+import { NOT_CANCELED, type CircleRole, type InviteRow, type Remote, type ReminderRow } from './remote';
+import type { CareShare, InviteHint, InviteLink } from '../types';
+import { byMatch, createInviteRecords, inviteFor } from './invites';
 import { buildCarePayload, careLink, newShareKey, payloadHash, sealPayload, type CareData } from '../lib/careShare';
 import { partWords } from '../lib/util';
 import { cloudConfigured, supabase, SupabaseRemote } from './supabase';
@@ -28,9 +29,9 @@ export type Phase =
   | 'needs-circle'   // keys ready; no circle yet
   | 'connected';
 
-interface State { phase: Phase; email: string; circleId: string | null; status: SyncEngine['status']; lastSyncedAt: number; error: string; role: CircleRole | null; newOwner: boolean }
+interface State { phase: Phase; email: string; circleId: string | null; status: SyncEngine['status']; lastSyncedAt: number; error: string; role: CircleRole | null; newOwner: boolean; heldBack: number; /** Someone else has a shared version of a record kept private here. */ sharedElsewhere: boolean }
 
-let state: State = { phase: cloudConfigured() ? 'signed-out' : 'off', email: '', circleId: null, status: 'idle', lastSyncedAt: 0, error: '', role: null, newOwner: (() => { try { return localStorage.getItem('idid.newOwner') === '1'; } catch { return false; } })() };
+let state: State = { phase: cloudConfigured() ? 'signed-out' : 'off', email: '', circleId: null, status: 'idle', lastSyncedAt: 0, error: '', role: null, heldBack: 0, sharedElsewhere: false, newOwner: (() => { try { return localStorage.getItem('idid.newOwner') === '1'; } catch { return false; } })() };
 const listeners = new Set<() => void>();
 const set = (p: Partial<State>) => { state = { ...state, ...p }; for (const l of listeners) l(); };
 export const useAccount = () => useSyncExternalStore((f) => { listeners.add(f); return () => { listeners.delete(f); }; }, () => state);
@@ -55,8 +56,16 @@ function startEngine() {
   if (!remote || !keys?.circleId || !keys.circleKey) return;
   stopEngine?.();
   engine = new SyncEngine(store, remote, keys as CircleSession, syncState);
+  // Until the server confirms the role, go by the last one seen, so a view-only device doesn't try to upload.
+  // The same for the owner's re-saves, so ones still queued from last time aren't dropped before the role is known.
+  try {
+    const last = localStorage.getItem(`idid.role.${keys.circleId}`);
+    engine.readOnly = last === 'viewer';
+    engine.resaveOld = last === 'owner';
+    engine.mayBeOwner = !last || last === 'owner';
+  } catch { /* storage unavailable */ }
   engine.myMemberIds = () => store.all('members').filter((m) => m.userId === keys?.userId || !m.userId).map((m) => m.id);
-  engine.onStatus = () => set({ status: engine!.status, lastSyncedAt: engine!.lastSyncedAt, error: engine!.status === 'error' ? engine!.lastError : '' });
+  engine.onStatus = () => set({ status: engine!.status, lastSyncedAt: engine!.lastSyncedAt, heldBack: engine!.heldBack, sharedElsewhere: engine!.sharedElsewhere, error: engine!.status === 'error' ? engine!.lastError : '' });
   engine.onRekey = () => { reopenCircle().catch((e) => set({ status: 'error', error: e instanceof Error ? e.message : String(e) })); };
   const stopSync = engine.start();
   // Refresh server reminder times when appointments or reminder settings change.
@@ -92,7 +101,7 @@ export async function refreshRole() {
   if (!remote || !keys?.circleId) return;
   const mine = (await remote.myMemberships()).find((m) => m.circle_id === keys!.circleId);
   const role = mine?.role ?? null;
-  if (engine) { engine.readOnly = role === 'viewer'; engine.resaveOld = role === 'owner'; }
+  if (engine) { engine.readOnly = role === 'viewer'; engine.resaveOld = role === 'owner'; engine.mayBeOwner = role === 'owner' || !role; }
   // Remember the last role seen, so someone who was just handed the circle gets a one-time note.
   try {
     const key = `idid.role.${keys.circleId}`;
@@ -131,7 +140,7 @@ export async function resume() {
 
 export function lockAccount() {
   stopEngine?.(); stopEngine = null; engine = null; keys = null;
-  if (state.phase !== 'off') set({ phase: remote ? 'needs-keys' : 'signed-out', status: 'idle' });
+  if (state.phase !== 'off') set({ phase: remote ? 'needs-keys' : 'signed-out', status: 'idle', heldBack: 0, sharedElsewhere: false });
 }
 
 /**
@@ -192,75 +201,132 @@ export async function unlockKeys(passphrase: string): Promise<'ok' | 'wrong-jour
   return 'ok';
 }
 
+/** What the app says when the server's ceiling on something a person creates is reached. */
+export const LIMIT_MESSAGE = 'You’ve reached the limit for';
+async function gently<T>(what: string, work: Promise<T>, then = ''): Promise<T> {
+  try { return await work; } catch (e) {
+    if (e instanceof Error && /limit reached/i.test(e.message)) throw new Error(`${LIMIT_MESSAGE} ${what} right now.${then}`);
+    throw e;
+  }
+}
+
 export async function startCircle() {
   if (!remote || !keys) throw new Error('Not ready');
-  const c = await createCircle(remote, keys);
+  const c = await gently('circles', createCircle(remote, keys));
   keys = { ...keys, circleId: c.circleId, circleKey: c.circleKey };
   await persistKeys();
   await store.queueAll(); // upload everything already on this device
   startEngine();
 }
 
+/** Sync now, and say whether both the upload and the download finished. */
+async function syncedNow(e: SyncEngine) {
+  const since = Date.now();
+  await e.sync();
+  return e.status === 'idle' && e.lastSyncedAt >= since;
+}
+
+/** Whether everything on this device is now saved in the circle just joined. */
+async function savedIn(circleId: string, e: SyncEngine) {
+  const role = (await remote!.myMemberships().catch(() => [])).find((m) => m.circle_id === circleId)?.role;
+  // An idle status alone isn't enough: a circle key change also ends idle, with changes still waiting.
+  return !!role && role !== 'viewer' && e.status === 'idle' && e.lastSyncedAt > 0 && e.heldBack === 0 && !(await store.outbox()).length;
+}
+
 /**
  * Join a circle from an invite. Everything on this device is uploaded to it. If this account had a
- * circle of its own that nobody else is in, that old copy is deleted from the server: the same data
- * now lives in the circle joined. Returns who the invite was made for, if the inviter said.
+ * circle of its own that nobody else is in, that old copy is deleted from the server, but only once
+ * it was brought up to date here and everything is saved in the circle joined; otherwise it's kept.
+ * If others are in the old circle, this account leaves it. Returns who the invite was made for, if
+ * the inviter said.
  */
 export async function join(token: string): Promise<{ suggestedMemberId: string | null }> {
   if (!remote || !keys) throw new Error('Not ready');
   const old = keys.circleId;
   const c = await joinWithInvite(remote, keys, token);
+  // Bring the old circle up to date before switching, since it may be removed below.
+  const before = old && old !== c.circleId ? engine : null;
+  if (before) before.onRekey = null; // we're leaving it, so don't reopen it
+  const oldSynced = !!before && (await syncedNow(before));
+  stopEngine?.(); stopEngine = null; engine = null;
   keys = { ...keys, circleId: c.circleId, circleKey: c.circleKey };
   await persistKeys();
   await store.dropLocal('sync'); // start reading the new circle from the beginning
   await store.queueAll();
   startEngine();
-  await engine?.sync();
+  const next = engine as SyncEngine | null;
+  await next?.sync();
   if (old && old !== c.circleId) {
-    const others = (await remote.circleMembers(old).catch(() => [])).filter((m) => m.user_id !== keys!.userId);
-    if (!others.length) await remote.deleteCircle(old).catch(() => undefined);
-    else await remote.removeMember(old, keys.userId).catch(() => undefined);
+    // null: couldn't check who else is there, so leave the old circle as it is.
+    const members = await remote.circleMembers(old).catch(() => null);
+    if (members?.some((m) => m.user_id !== keys!.userId)) await remote.removeMember(old, keys.userId).catch(() => undefined);
+    else if (members && oldSynced && next && (await savedIn(c.circleId, next))) await remote.deleteCircle(old).catch(() => undefined);
   }
-  const inv = store.get('invitations', token.split('.')[0]);
+  // Found by the secret in the link (or an older app's record by its id).
+  const inv = await inviteFor(store, token);
   return { suggestedMemberId: inv?.memberId ?? null };
 }
 
 export async function invite(): Promise<string> {
-  return (await invitePerson({ name: '', memberId: null, role: 'member', contact: '' })).link;
+  return (await invitePerson({ name: '', memberId: null, role: 'member', contact: '' })).link.link;
 }
 
-/** Make a one-time invite link for someone, and remember who it's for so its status can be shown. */
-export async function invitePerson(o: { name: string; memberId: string | null; role: 'member' | 'viewer'; contact: string }): Promise<Invitation> {
+/**
+ * Make a one-time invite link for someone. The link stays private to this account (`inviteLinks`); the circle
+ * sees only who it's for (`inviteHints`), so its status can be shown to the maker and the owner.
+ */
+export async function invitePerson(o: { name: string; memberId: string | null; role: 'member' | 'viewer'; contact: string }): Promise<{ hint: InviteHint; link: InviteLink }> {
   if (!remote || !keys?.circleKey) throw new Error('Connect a circle first.');
-  const token = await makeInvite(remote, keys as CircleSession, o.role);
-  const inv: Invitation = { id: token.split('.')[0], ...o, link: `${location.origin}${location.pathname}#invite=${token}`, createdBy: getDevice().activeMemberId, createdAt: Date.now(), cancelledAt: null };
-  await store.put('invitations', inv);
-  return inv;
+  const base = typeof location === 'undefined' ? '' : `${location.origin}${location.pathname}`;
+  return gently('invites', createInviteRecords(store, remote, keys as CircleSession, o, getDevice().activeMemberId ?? null, base));
 }
 
-export type InviteStatus = 'waiting' | 'joined' | 'expired' | 'cancelled';
-/** The server's view of this circle's invites, by id. */
+export type { InviteStatus } from './invites';
+export { statusOf } from './invites';
+/** The server's view of this circle's invites (only the ones this account made, or all for the owner), by `hint_match`. */
 export async function inviteStatuses(): Promise<Map<string, InviteRow>> {
   if (!remote || !keys?.circleId) return new Map();
-  return new Map((await remote.listInvites(keys.circleId)).map((r) => [r.id, r]));
-}
-export function statusOf(inv: Invitation, row: InviteRow | undefined, now = Date.now()): InviteStatus {
-  if (row?.used_by) return 'joined';
-  if (inv.cancelledAt || !row) return 'cancelled';
-  return Date.parse(row.expires_at) < now ? 'expired' : 'waiting';
+  return byMatch(await remote.listInvites(keys.circleId));
 }
 
-export async function cancelInvitation(id: string) {
-  await remote?.revokeInvite(id).catch(() => undefined);
-  if (store.get('invitations', id)) await store.patch('invitations', id, { cancelledAt: Date.now() });
+/**
+ * Stop an invite's link from working (its maker, or the circle's owner, who finds it by its match). It is marked
+ * canceled only once the server deleted it, or when the maker's own list no longer has it (it already stopped).
+ */
+export async function cancelInvitation(hintId: string) {
+  const hint = store.get('inviteHints', hintId);
+  if (!hint) throw new Error('Invite not found.');
+  const link = store.all('inviteLinks').find((l) => l.hintId === hintId);
+  const rows = await inviteStatuses();
+  // Shared hints can be edited by anyone who can add to the circle, so a match may point at another invite. With
+  // this device's own link record, only its id counts. Without one (the owner), the match counts only if the row
+  // was made by the account linked to the profile the hint names as its maker.
+  let row: InviteRow | undefined;
+  if (link) row = [...rows.values()].find((r) => r.id === link.id);
+  else if (hint.match) {
+    row = rows.get(hint.match);
+    const maker = hint.createdBy ? store.get('members', hint.createdBy)?.userId : undefined;
+    if (row && (!maker || row.created_by !== maker)) throw new Error(NOT_CANCELED);
+  }
+  if (row) await cancelInviteRow(row.id);
+  // Not listed: for the maker, who lists all of their own, it already stopped working. Anyone else can't tell.
+  else if (!link) throw new Error('Only whoever made this invite, or the circle’s owner, can cancel it.');
+  await store.patch('inviteHints', hintId, { cancelledAt: Date.now() });
 }
 
-/** Cancel an invite and make a fresh link for the same person. */
-export async function renewInvitation(id: string): Promise<Invitation> {
-  const old = store.get('invitations', id);
-  if (!old) throw new Error('Invite not found');
-  await cancelInvitation(id);
-  return invitePerson({ name: old.name, memberId: old.memberId, role: old.role, contact: old.contact });
+/** Stop a link by its server id: an invite whose name isn't known (made by an older app), or an older app's record. */
+export async function cancelInviteRow(id: string) {
+  if (!remote) throw new Error('Connect a circle first.');
+  await remote.revokeInvite(id);
+}
+
+/** Cancel an invite and make a fresh link for the same person (only where this device has the link). */
+export async function renewInvitation(hintId: string): Promise<{ hint: InviteHint; link: InviteLink }> {
+  const hint = store.get('inviteHints', hintId);
+  const link = store.all('inviteLinks').find((l) => l.hintId === hintId);
+  if (!hint || !link) throw new Error('Invite not found.');
+  await cancelInvitation(hintId);
+  return invitePerson({ name: hint.name, memberId: hint.memberId, role: hint.role, contact: link.contact });
 }
 
 /** Owner only: hand the circle to someone already in it. You stay in the circle and can view and add. */
@@ -360,7 +426,7 @@ async function reopenCircle() {
     stopEngine?.(); stopEngine = null; engine = null;
     keys = { ...keys, circleId: null, circleKey: null, oldKeys: undefined, ridSeed: undefined, keyVersion: undefined };
     await persistKeys(); await store.dropLocal('sync'); await store.dropLocal(REKEY);
-    set({ phase: 'needs-circle', circleId: null, role: null });
+    set({ phase: 'needs-circle', circleId: null, role: null, heldBack: 0, sharedElsewhere: false });
     return;
   }
   if ((c.keyVersion ?? 1) > (keys.keyVersion ?? 1)) {
@@ -368,7 +434,7 @@ async function reopenCircle() {
     await persistKeys();
     // Read again from the first row that was skipped because no key we had could open it.
     const st = await syncState.load();
-    if (st.skippedFrom !== undefined) await syncState.save({ lastSeq: Math.min(st.lastSeq, st.skippedFrom - 1) });
+    if (st.skippedFrom !== undefined) { const { skippedFrom, ...rest } = st; await syncState.save({ ...rest, lastSeq: Math.min(st.lastSeq, skippedFrom - 1) }); }
     startEngine();
   } else if (engine) {
     // Nothing newer: skip rows no key can open for now (they're remembered and read again once a newer key arrives).
@@ -381,12 +447,13 @@ export function syncNow() { return engine?.sync(); }
 
 export async function signOut() {
   stopEngine?.(); stopEngine = null; engine = null; keys = null; remote = null;
+  store.accountId = null; // new safety plans no longer belong to this account
   await store.dropLocal(SESSION); await store.dropLocal('sync');
   // Nothing waiting for this account may reach the next one: its notifications and unsent requests.
   await stopPush();
   try { localStorage.removeItem('idid.requests.queue'); } catch { /* ignore */ }
   if (cloudConfigured()) await supabase().auth.signOut().catch(() => undefined);
-  set({ phase: cloudConfigured() ? 'signed-out' : 'off', circleId: null, email: '', status: 'idle' });
+  set({ phase: cloudConfigured() ? 'signed-out' : 'off', circleId: null, email: '', status: 'idle', heldBack: 0, sharedElsewhere: false });
 }
 
 /** Keep the server copy of account keys in step with a new passphrase. */
@@ -433,7 +500,7 @@ export async function scheduleServerReminders() {
   if (me && nudgesFor(me, d)) {
     for (const t of nudgeTimesBetween(me.id, now, until, d.nudgesPerDay, d.quietStart, d.quietEnd)) rows.push({ user_id: keys.userId, kind: 'checkin', fire_at: new Date(t).toISOString(), tag: `nudge-${t}` });
   }
-  await remote.replaceOwnReminders(rows);
+  await gently('reminders', remote.replaceOwnReminders(rows));
 }
 
 // ---------- Care team: read-only shared views ----------
@@ -477,7 +544,7 @@ export function scheduleCarePublish(ms = 8000) {
 export async function createCareShare(o: Omit<CareShare, 'id' | 'key' | 'createdAt' | 'updatedAt' | 'publishedAt' | 'publishedHash'>): Promise<{ share: CareShare; link: string }> {
   if (!remote) throw new Error('Sign in to your online account first.');
   if (!o.consentedAt) throw new Error('Sharing needs your agreement first.');
-  const id = await remote.createCareShare(o.expiresAt ? new Date(o.expiresAt).toISOString() : null);
+  const id = await gently('shared views', remote.createCareShare(o.expiresAt ? new Date(o.expiresAt).toISOString() : null), ' Remove one you no longer need, then try again.');
   const now = Date.now();
   const share: CareShare = { ...o, id, key: newShareKey(), createdAt: now, updatedAt: now, publishedAt: null, publishedHash: '' };
   await store.put('careShares', share);

@@ -1,4 +1,5 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { NOT_CANCELED } from './remote';
 import type { CareShareRow, InviteRow, MembershipRow, ProfileRow, PushSub, RecordRow, ReminderRow, Remote } from './remote';
 
 const URL_ = import.meta.env.VITE_SUPABASE_URL as string | undefined;
@@ -27,6 +28,8 @@ export async function anonRpc(name: string, args: Record<string, unknown>, fetch
   if (!r.ok) throw new Error(`counts not sent (${r.status})`);
 }
 
+const MAX_REMINDERS = 900;
+
 const check = <T>(r: { data: T; error: { message: string } | null }) => { if (r.error) throw new Error(r.error.message); return r.data; };
 
 export class SupabaseRemote implements Remote {
@@ -45,13 +48,26 @@ export class SupabaseRemote implements Remote {
     return check(await this.sb.from('circle_members').select('circle_id,user_id,role,sealed_circle_key').eq('circle_id', circleId)) as MembershipRow[];
   }
   async createCircle(sealedKey: string) { return check(await this.sb.rpc('create_circle', { sealed_key: sealedKey })) as string; }
-  async createInvite(circleId: string, wrapped: string, role: 'member' | 'viewer' = 'member') {
-    return (check(await this.sb.from('invites').insert({ circle_id: circleId, wrapped_circle_key: wrapped, role }).select('id').single()) as { id: string }).id;
+  async createInvite(circleId: string, wrapped: string, role: 'member' | 'viewer' = 'member', hintMatch?: string) {
+    const row = { circle_id: circleId, wrapped_circle_key: wrapped, role };
+    const insert = (r: object) => this.sb.from('invites').insert(r).select('id').single();
+    let res = await insert(hintMatch ? { ...row, hint_match: hintMatch } : row);
+    // A server that doesn't have the hint column yet.
+    if (hintMatch && res.error?.code === 'PGRST204') res = await insert(row);
+    return (check(res) as { id: string }).id;
   }
   async listInvites(circleId: string) {
-    return check(await this.sb.from('invites').select('id,created_at,expires_at,used_by,used_at,role,created_by').eq('circle_id', circleId)) as InviteRow[];
+    const cols = 'id,created_at,expires_at,used_by,used_at,role,created_by';
+    const list = (c: string) => this.sb.from('invites').select(c).eq('circle_id', circleId);
+    let res = await list(`${cols},hint_match`);
+    if (res.error?.code === '42703') res = await list(cols); // no hint column yet
+    return (check(res) as unknown as InviteRow[]).map((r) => ({ ...r, hint_match: r.hint_match ?? null }));
   }
-  async revokeInvite(id: string) { check(await this.sb.from('invites').delete().eq('id', id)); }
+  async revokeInvite(id: string) {
+    // Row-level security makes a delete of someone else's invite remove nothing, without an error: check.
+    const rows = check(await this.sb.from('invites').delete().eq('id', id).select('id')) as { id: string }[] | null;
+    if (!rows?.length) throw new Error(NOT_CANCELED);
+  }
   async transferOwnership(circleId: string, newOwner: string) {
     check(await this.sb.rpc('transfer_ownership', { c: circleId, new_owner: newOwner }));
   }
@@ -69,7 +85,7 @@ export class SupabaseRemote implements Remote {
     return check(await this.sb.from('records').select('rid,ct,seq,updated_by').eq('circle_id', circleId).gt('seq', afterSeq).order('seq').limit(limit)) as RecordRow[];
   }
   async getRecord(circleId: string, rid: string) {
-    const rows = check(await this.sb.from('records').select('rid,ct,seq').eq('circle_id', circleId).eq('rid', rid).limit(1)) as RecordRow[];
+    const rows = check(await this.sb.from('records').select('rid,ct,seq,updated_by').eq('circle_id', circleId).eq('rid', rid).limit(1)) as RecordRow[];
     return rows[0] ?? null;
   }
   async circlePublicKeys(circleId: string) {
@@ -79,7 +95,19 @@ export class SupabaseRemote implements Remote {
     return check(await this.sb.rpc('rotate_circle_key', { c: circleId, sealed, keyring })) as { cancelled: number; seq: number };
   }
   async push(circleId: string, rows: { rid: string; ct: string }[]) {
-    if (rows.length) check(await this.sb.from('records').upsert(rows.map((r) => ({ circle_id: circleId, ...r })), { onConflict: 'circle_id,rid' }));
+    if (!rows.length) return [];
+    const saved = check(await this.sb.from('records').upsert(rows.map((r) => ({ circle_id: circleId, ...r })), { onConflict: 'circle_id,rid' }).select('rid'));
+    return (saved as { rid: string }[]).map((r) => r.rid);
+  }
+  async disown(circleId: string, rows: { rid: string; ct: string }[]) {
+    if (!rows.length) return [];
+    const r = await this.sb.rpc('disown_records', { c: circleId, rows });
+    // A server without the function (before the 29 November migration) can't save a row without putting this
+    // account's name on it, and that name would make someone else's shared version look like this account's own
+    // (and so replace a private record). So nothing is written: the rows stay on the earlier key, which everyone
+    // in the circle keeps. They count as dealt with, so nothing waits on them.
+    if (r.error && (r.error.code === 'PGRST202' || r.error.code === '42883')) return rows.map((x) => x.rid);
+    return (check(r) as string[] | null) ?? [];
   }
   subscribe(circleId: string, onChange: () => void) {
     const ch = this.sb.channel(`records-${circleId}`)
@@ -89,7 +117,10 @@ export class SupabaseRemote implements Remote {
   }
   async replaceOwnReminders(rows: ReminderRow[]) {
     check(await this.sb.from('reminders').delete().eq('user_id', this.uid!).in('kind', ['appointment', 'checkin', 'tip', 'med']).is('sent_at', null));
-    if (rows.length) check(await this.sb.from('reminders').upsert(rows, { onConflict: 'user_id,tag', ignoreDuplicates: true }));
+    // The server refuses more than 1,000 unsent reminders per account, and with them the whole upload. Send the
+    // soonest, leaving room for the ones made one at a time; later ones go up on a later refresh.
+    const soonest = [...rows].sort((a, b) => Date.parse(a.fire_at) - Date.parse(b.fire_at)).slice(0, MAX_REMINDERS);
+    if (soonest.length) check(await this.sb.from('reminders').upsert(soonest, { onConflict: 'user_id,tag', ignoreDuplicates: true }));
   }
   async addReminder(row: ReminderRow) {
     check(await this.sb.from('reminders').upsert(row, { onConflict: 'user_id,tag', ignoreDuplicates: true }));
